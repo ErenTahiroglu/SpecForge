@@ -1,10 +1,259 @@
-# SpecForge — Engineering Specification and SI-Unit Auditor
+<div align="center">
 
-SpecForge compares measurements in two engineering documents. It reads structured rows such as `P-101 | pressure | 10 bar`, converts the values to SI units with [Pint](https://pint.readthedocs.io/), and reports differences with the exact document, line and original text of both sides. The audit engine uses no language model and no external AI API, makes no network calls of its own, and decides every comparison deterministically. Where the computation happens depends on how you run it; see [Local and hosted operation](#local-and-hosted-operation).
+# SpecForge
 
-It is a Kiroween 2026 **Frankenstein** candidate, developed with Kiro (specifications, steering, hooks and an MCP tool are in [`.kiro/`](.kiro/)).
+**The spec says `10 bar`. The purchasing sheet says `900 kPa`. Which one will you order?**
 
-**Status:** a working application that runs locally. A public Streamlit Community Cloud app exists at <https://kirospecforge.streamlit.app/>. The interface it shows depends on which reviewed revision of the `main` branch has been deployed (see [Hosted operation](#hosted-operation-streamlit-community-cloud)). The Source and View interface described below is the interface of this source tree. SpecForge is **not a certification** of any document, and a result without conflicts covers only the rows that were actually compared.
+A deterministic auditor that finds contradictions between two engineering documents, with the exact file, line and original text of both sides.
+
+[![Python CI](https://github.com/ErenTahiroglu/SpecForge/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/ErenTahiroglu/SpecForge/actions/workflows/ci.yml)
+![Python](https://img.shields.io/badge/python-3.11%20%7C%203.12-blue)
+![License](https://img.shields.io/badge/license-MIT-green)
+![LLM](https://img.shields.io/badge/LLM%20in%20the%20audit%20path-none-lightgrey)
+
+[Live demo](https://kirospecforge.streamlit.app/) · [Architecture](#architecture) · [Quick start](#quick-start) · [Technical reference](#local-and-hosted-operation) · [Known limits](#known-limits-of-the-review)
+
+</div>
+
+---
+
+## The problem
+
+Specifications and bills of materials drift apart. One document writes pressure in `bar`, the other in `kPa`. One writes flow in `L/min`, the other in `m^3/s`. A person who compares them by eye misses the real conflict or flags false ones. A language model is worse: it can confirm a wrong number with a confident sentence, and nobody can reproduce its answer.
+
+SpecForge takes the other road. It reads structured rows such as `P-101 | pressure | 10 bar`, converts every value to SI with [Pint](https://pint.readthedocs.io/), compares the values with a stated tolerance, and shows both original lines side by side. No language model and no external AI API is in the audit path. The same input always gives the same result.
+
+The rule that shapes the whole code base: **a row the engine cannot read is never a pass.** It stays visible as a warning, and the result says `coverage_complete: false`.
+
+```text
+spec.md    line 3   P-101 | pressure | 10 bar        ->  1,000,000 Pa
+bom.md     line 3   P-101 | pressure | 900 kPa       ->    900,000 Pa
+                                                         10 % apart  ->  CONFLICT
+```
+
+Built for the Kiroween 2026 **Frankenstein** category. The specifications, steering files, hook and MCP tool that Kiro used are tracked in [`.kiro/`](.kiro/).
+
+## What you get
+
+| Capability | Behavior |
+|---|---|
+| **Unit-aware comparison** | `12 L/min` equals `0.0002 m^3/s`. `25 mm` equals `0.025 m`. Dimensions that differ (for example `bar` against `m`) are reported, not compared. |
+| **Evidence, not opinions** | Every finding cites document, line and the original text of both rows. A PDF row cites `file.pdf:page-N`. |
+| **Honest verdicts** | Four outcomes: `CONFLICTS_FOUND`, `NOTHING_COMPARED`, `NO_CONFLICTS_PARTIAL_COVERAGE`, `NO_CONFLICTS_IN_COMPARED_ROWS`. A clean pass needs full coverage of the supported rows. |
+| **Self-contradiction detection** | If one file repeats a tag and property with different values, the result carries `INTERNAL_CONTRADICTION` and that item is not compared across files. |
+| **Refuses to guess** | `ton`, `gallon`, `hp`, `Btu`, `bbl` and similar units have several meanings. They are refused, not guessed. `degC` is read as absolute or as a difference only when the unit or a clear label says so. |
+| **Three front doors** | A Streamlit web UI, a FastAPI JSON endpoint and a Kiro MCP tool. All three call the same function. |
+| **Fail-closed input** | Size limits, a PDF gate, bidirectional-text filename checks and numeric range checks. A bad input gives an error code, never a silent skip. |
+
+## Architecture
+
+All three interfaces end in one pure function, `audit_documents` in [`app/core.py`](app/core.py). The UI adds ingestion (files to text) and presentation (result to cards and Markdown). The API and the MCP tool pass text straight in.
+
+```mermaid
+graph TD
+    subgraph Clients
+        U[Browser user]
+        H[curl / automation]
+        K[Kiro IDE or CLI]
+    end
+
+    subgraph "Interfaces (app/)"
+        UI["ui.py<br/>Streamlit app"]
+        API["api.py<br/>FastAPI: GET /health, POST /audit"]
+        MCP["mcp_server.py<br/>FastMCP stdio tool:<br/>compare_engineering_rows"]
+    end
+
+    subgraph "Input guards"
+        UP["upload_policy.py<br/>PDF off unless env flag = 1"]
+        ING["ingest.py<br/>.md .txt .csv .pdf to text<br/>byte, page and stream limits"]
+    end
+
+    subgraph "Engine (no network, no LLM)"
+        CORE["core.py: audit_documents"]
+        PARSE["_parse<br/>row grammar, CSV quote blocks,<br/>unsupported-row recognizer"]
+        UNITS["Pint registry<br/>unit syntax check, ambiguity refusal,<br/>temperature semantics"]
+        CMP["Group by tag + property<br/>min/max extremes per source<br/>relative difference vs tolerance"]
+        VER["audit_verdict<br/>verdict + coverage_complete"]
+    end
+
+    subgraph Presentation
+        REP["report.py<br/>build_view, render_markdown"]
+    end
+
+    U --> UI
+    H --> API
+    K --> MCP
+    UI --> UP --> ING
+    ING -->|"documents: name to text"| CORE
+    API -->|"1 to 12 documents + tolerance"| CORE
+    MCP -->|"spec + bom + tolerance"| CORE
+    CORE --> PARSE --> UNITS --> CMP --> VER
+    VER -->|"result dict:<br/>findings, matches, unmatched,<br/>warnings, coverage"| UI
+    VER --> API
+    VER --> MCP
+    UI --> REP
+    REP -->|"cards, Markdown, JSON download"| U
+```
+
+How one audit runs in the web UI:
+
+```mermaid
+sequenceDiagram
+    actor User
+    participant UI as ui.py
+    participant Pol as upload_policy.py
+    participant Ing as ingest.py
+    participant Core as core.audit_documents
+    participant Rep as report.py
+
+    User->>UI: choose Source, press "Run audit"
+    UI->>Pol: refused_pdf_names(names)
+    alt PDF refused (default)
+        Pol-->>UI: PDF_DISABLED_IN_WEB_UI
+        UI-->>User: whole pair blocked, nothing audited
+    else allowed
+        UI->>Ing: ingest_pair(A, B)
+        Ing-->>UI: documents + input issues
+        UI->>Core: audit_documents(docs, tolerance)
+        Core-->>UI: findings, matches, warnings, verdict
+        UI->>Rep: build_view + render_markdown
+        Rep-->>UI: AuditView + report text
+        UI-->>User: Overview / Detailed evidence, MD and JSON downloads
+    end
+```
+
+**Design decisions that matter**
+
+- **One engine, three adapters.** Behavior cannot drift between the UI, the API and the MCP tool, because none of them contains comparison logic.
+- **Presentation state never re-runs the audit.** The Overview and Detailed evidence views read one stored result. Switching views, filters or the selected finding does not call the engine.
+- **Extremes instead of pairs.** For repeated rows, the engine compares only the minimum and the maximum of each source. For consistent groups this equals checking every pair, and it keeps the cost linear. The proof is in the comments of `audit_documents`.
+- **Tolerance floor.** The enforced tolerance is `max(requested, 1e-12)`, because unit conversion uses binary floating point. The result reports both `tolerance` and `effective_tolerance`.
+
+## Tech stack: why each piece is here
+
+| Tool | Version pin | The role it plays | Why this one |
+|---|---|---|---|
+| **Pint** | `0.25.3` (Python 3.11), `0.26.2` (Python 3.12+) | Unit parsing, dimensional analysis and SI conversion. Runs with `autoconvert_offset_to_baseunit=True`. | The numbers must come from a tested unit library, not from a model or hand-written factors. Dimensionality objects also catch `bar` against `m` before any arithmetic. |
+| **Streamlit** | `1.67.0` | The web UI: Source selector, Run audit, Overview and Detailed evidence views, downloads. Upload limit set in [`.streamlit/config.toml`](.streamlit/config.toml). | A reviewer can use the tool with no front-end build step. Local runs disable usage statistics. |
+| **FastAPI** + **uvicorn** | `0.162.6`, `0.54.0` | `POST /audit` and `GET /health` for scripts and CI. | Request validation is declarative. The model enforces 1 to 12 documents and a tolerance from 0 to 0.2 before the engine runs. |
+| **Pydantic** | `2.14.3` | The `AuditRequest` model. | Bounds are checked at the trust boundary. |
+| **pypdf** | `6.21.4` | Text extraction for PDFs, only in explicitly opted-in local runs. | Pure Python, so no system dependency. The page, stream and form-object limits in `app/ingest.py` were written for this exact version. |
+| **mcp** (`FastMCP`) | `1.30.0` | Exposes `compare_engineering_rows` over stdio to Kiro. | Lets the agent call the auditor directly instead of re-deriving unit conversions in a prompt. |
+| **pytest** + **Hypothesis** | `9.2.0`, `6.170.15` | 801 test functions in `tests/`. Hypothesis generates the property-based cases. | Parsers and numeric boundaries fail on inputs nobody wrote by hand. Property tests find those inputs. |
+| **httpx** | `0.28.1` | HTTP client used by the API tests. | Needed by the FastAPI test client. |
+
+Only direct dependencies are pinned. Transitive dependencies are resolved by `pip` and are not locked.
+
+## Quick start
+
+Requires Git and Python 3.11 or 3.12. The maintainer ran these commands on macOS. Windows and Python 3.13 are untested.
+
+```bash
+git clone https://github.com/ErenTahiroglu/SpecForge.git
+cd SpecForge
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+python -m pytest -q
+```
+
+### Web interface
+
+```bash
+python -m streamlit run app/ui.py
+```
+
+1. Choose a **Source**: `Basic` (`examples/spec.md` and `examples/bom.md`), `Pump station` (`examples/pump_station/`) or `My files` (`.md`, `.txt`, `.csv`).
+2. Press **Run audit**. Changing the source, the files or the tolerance removes the old result.
+3. Switch between **Overview** and **Detailed evidence**. Both show the same stored audit.
+4. Download the Markdown report or the JSON data.
+
+Start Streamlit from the repository root so that it reads `.streamlit/config.toml`.
+
+### JSON API
+
+```bash
+python -m uvicorn app.api:app --port 8000
+```
+
+```bash
+curl -s http://127.0.0.1:8000/health
+curl -s http://127.0.0.1:8000/audit -H 'content-type: application/json' \
+  -d '{"documents":{"spec.md":"P-101 | pressure | 10 bar","bom.md":"P-101 | pressure | 900 kPa"}}'
+```
+
+`POST /audit` takes 1 to 12 named documents and an optional `tolerance` (default `0.01`, range 0 to 0.2). Each document is limited to 200,000 characters and 5,000 lines.
+
+### Kiro MCP tool
+
+The server is registered in [`.kiro/settings/mcp.json`](.kiro/settings/mcp.json) as `specforge` (`python -m app.mcp_server`). Read the setup conditions and limits in [Kiro MCP tool](#kiro-mcp-tool-1).
+
+### Environment variables
+
+The application needs **no `.env` file and no API key**. The repository has no `.env.example`. These are the only variables that the code reads:
+
+| Variable | Read by | Effect |
+|---|---|---|
+| `SPECFORGE_ENABLE_LOCAL_PDF_UI` | `app/upload_policy.py` | Exactly `1` turns on PDF upload in the web UI. Any other value, or none, keeps PDF off. Do not set it on a public deployment, and do not add it as a Streamlit Cloud secret. |
+| `CHECKPOINT_PRIVATE_PATHS` | `scripts/checkpoint_state.py` | `:`-separated directories that the code index must never reach. Development tooling only. |
+| `CHECKPOINT_ALLOW_PATHS` | `scripts/checkpoint_state.py` | `:`-separated non-git sibling directories that may be indexed. Development tooling only. |
+
+```bash
+SPECFORGE_ENABLE_LOCAL_PDF_UI=1 python -m streamlit run app/ui.py
+```
+
+There is no `Makefile` and no `pyproject.toml`. The commands above are the complete set.
+
+## Try it: the built-in demos
+
+Comparing `examples/spec.md` with `examples/bom.md` gives exactly one conflict and two equivalent pairs:
+
+| Item | Spec | BOM | Result |
+|---|---|---|---|
+| `P-101 / pressure` | `10 bar` | `900 kPa` | **Conflict**, 10 % difference |
+| `P-101 / flow` | `12 L/min` | `0.0002 m^3/s` | Equivalent |
+| `V-201 / inner_diameter` | `25 mm` | `0.025 m` | Equivalent |
+
+The **Pump station** case in [`examples/pump_station/`](examples/pump_station/) is synthetic and shows the honest side of the engine. It gives `CONFLICTS_FOUND` with `coverage_complete = false` and four items that are not compared, each with its source row:
+
+- `5 hp` is not matched to `3.7 kW`, because `hp` has more than one meaning.
+- `"T-301","design_temperature","95 degC"` is a quoted CSV row, which is not supported.
+- Two rows have no partner in the other document.
+
+`tests/test_r6a_pump_station_case.py` checks these numbers with plain arithmetic, independent of Pint.
+
+## Directory structure
+
+```text
+SpecForge/
+├── app/
+│   ├── core.py             # Audit engine: row grammar, Pint conversion, unit and temperature rules, verdict
+│   ├── ingest.py           # Uploads to text: .md/.txt/.csv/.pdf, size and PDF structure limits
+│   ├── upload_policy.py    # One policy for allowed file types; PDF off unless the env flag is "1"
+│   ├── report.py           # Result to cards, coverage items and the Markdown report
+│   ├── ui.py               # Streamlit app: Source, Run audit, Overview / Detailed evidence
+│   ├── api.py              # FastAPI app: GET /health, POST /audit
+│   ├── mcp_server.py       # FastMCP stdio server: compare_engineering_rows
+│   └── ste_checker.py      # P2 foundation: protected spans only, no findings, not wired to any interface
+├── tests/                  # pytest + Hypothesis suites, one file per regression theme (801 test functions)
+├── examples/
+│   ├── spec.md, bom.md     # Demo: 1 conflict + 2 equivalences
+│   └── pump_station/       # Synthetic case with spec.md and purchasing.csv
+├── scripts/
+│   ├── checkpoint_refresh.sh   # Optional dev tooling: refresh local code indexes
+│   └── checkpoint_state.py     # State and safety checks for that script
+├── .kiro/
+│   ├── specs/              # Requirements, design and tasks per feature (specforge, engineering-auditor, p1-*, p2-*, r6a-*)
+│   ├── steering/           # product.md and engineering_rules.md
+│   ├── hooks/              # Run tests/test_core.py and tests/test_api.py when app/ or tests/ Python files are saved
+│   └── settings/mcp.json   # Registers the MCP server for Kiro
+├── .streamlit/config.toml  # maxUploadSize = 2 (MB); gatherUsageStats = false for local runs
+├── .github/workflows/ci.yml# pytest on Python 3.11 and 3.12 (pull requests to development; pushes to development and main)
+├── .devcontainer/          # Dev Container / Codespaces setup (see known limits)
+├── docs/                   # Kiro CLI bootstrap session and its execution log
+├── requirements.txt        # Direct dependencies, pinned
+└── LICENSE                 # MIT
+```
 
 ## Local and hosted operation
 
@@ -32,52 +281,7 @@ A public app runs on Streamlit Community Cloud at <https://kirospecforge.streaml
 - **Repeated rows in one file.** If one file repeats a tag and property, every repeat must agree with every other repeat, not only with the first one. The smallest and the largest value (after conversion to SI) must be within the effective tolerance (this is equivalent to checking every pair, because the allowed difference is below 1; see the comment in `app/core.py`). Otherwise the file contradicts itself: the result carries an `INTERNAL_CONTRADICTION` finding with both decisive rows, nothing from that file is compared with the other file for this item, and `coverage_complete` is `false`. This does not depend on the row order. Pages of one PDF count as one file. **Between two files**, every value of one file must also be within the tolerance of every value of the other file, not only the first rows: the result shows the worst pair of rows (for example `A: 100 m, 101 m` against `B: 99.5 m` is a conflict, because 101 m against 99.5 m differs by 1.49 %). Only the extreme values of each file are compared, which is equivalent to checking all pairs because each file is already consistent. With three or more files, each other file is still compared with the first file only (known limit, issue #19).
 - Equal dimensions are **not** proof of equal meaning: for example torque and energy share a dimension. The engine does not know what a property means, and it does not check gauge versus absolute pressure.
 
-## Quick start
-
-Requires Git and Python 3.11 or 3.12. These commands were run on macOS; Windows and Python 3.13 have not been tested.
-
-```bash
-git clone https://github.com/ErenTahiroglu/SpecForge.git
-cd SpecForge
-python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install -r requirements.txt
-python -m pytest -q
-```
-
-Direct dependencies are pinned to the versions tested on Python 3.11 and 3.12 (see [`requirements.txt`](requirements.txt); Pint differs by Python version because Pint 0.26 needs Python 3.12). Transitive dependencies are not locked.
-
-### Web interface
-
-```bash
-python -m streamlit run app/ui.py
-```
-
-This is the interface of this source tree. The hosted interface depends on the deployed `main` revision (see [Hosted operation](#hosted-operation-streamlit-community-cloud)).
-
-- **Source.** Choose one of three sources: **Basic** (`examples/spec.md` and `examples/bom.md`, synthetic), **Pump station** (`examples/pump_station/`, synthetic) or **My files**. For My files, choose Document A and Document B (`.md`, `.txt` or `.csv`) in the upload boxes. Choosing a file switches the source to My files.
-- **PDF upload is off by default.** The web interface accepts `.md`, `.txt` and `.csv` only. A `.pdf` (in any letter case) in either upload box is refused, and the whole pair is not audited. The interface shows: "PDF upload is disabled in the public demo; use Markdown, TXT or CSV. The PDF engine remains available only in explicitly opted-in local operation." The refusal is checked on the server, after the files are received and before any PDF reader runs. It does not depend on the browser's file filter only.
-- **Local PDF opt-in.** To read text-based PDFs on your own machine, start the app with the environment variable set to exactly `1`: `SPECFORGE_ENABLE_LOCAL_PDF_UI=1 python -m streamlit run app/ui.py`. Any other value (`true`, `yes`, `0`, empty) keeps PDF off. The opt-in enables the PDF engine and its [PDF limits](#pdf-limits); those limits are not a CPU-time or memory guarantee. Do not set this variable on a public deployment. On Streamlit Community Cloud, root-level secrets are also exposed as environment variables, so do not add it as a Cloud secret either. The JSON API and the MCP tool accept text only; they are not changed.
-- **Run audit.** Press **Run audit** to start an audit. The audit engine runs once for each press. Changing the source, the files or the tolerance after a run removes the old result, so press **Run audit** again.
-- **View.** After a run, choose **Overview** or **Detailed evidence** under **View**. Both views show the same stored audit. The View switch only changes the presentation. It never runs an audit again.
-- **Downloads.** The Markdown report and the JSON data come from the same audit and do not change when you switch the view.
-- **Limits.** The **Formats & limits** control lists the supported files and rows. A file name that contains invisible text-direction characters blocks **Run audit** until you rename the file. This guards one known spoofing case. It does not prevent every misleading file name.
-
-### JSON API
-
-```bash
-python -m uvicorn app.api:app --port 8000
-```
-
-```bash
-curl -s http://127.0.0.1:8000/health
-curl -s http://127.0.0.1:8000/audit -H 'content-type: application/json' \
-  -d '{"documents":{"spec.md":"P-101 | pressure | 10 bar","bom.md":"P-101 | pressure | 900 kPa"}}'
-```
-
-`POST /audit` takes 1–12 named documents and an optional `tolerance`. Each document is limited to 200,000 characters and 5,000 lines.
-
-#### Result fields: `status`, `verdict`, `coverage_complete`
+## Result fields: `status`, `verdict`, `coverage_complete`
 
 Every result (core, `POST /audit`, the MCP tool and the JSON export) carries three top-level outcome fields. Consumers should branch on `verdict` and `coverage_complete`.
 
@@ -86,21 +290,6 @@ Every result (core, `POST /audit`, the MCP tool and the JSON export) carries thr
 - `coverage_complete`: `true` only if at least one comparison was made and there is no coverage gap *within the supported structured-row scope*. It is not a certification of an entire document. Gaps are unparsed or unsupported rows (`UNPARSED_ROW`, `UNSUPPORTED_UNIT`, `AMBIGUOUS_UNIT`), unmatched rows, dimension or temperature mismatches, ambiguous comparisons and inconsistent repeats. A consistent repeat of the same value in one file is an informational note, not a gap. A conflict with complete coverage gives `CONFLICTS_FOUND` with `coverage_complete: true`; a conflict with a gap gives `CONFLICTS_FOUND` with `coverage_complete: false`.
 
 The web interface's JSON download adds the same two fields at its top level; there they also count input problems such as an unreadable file, which the audit engine never sees.
-
-### Demonstration
-
-The files in [`examples/`](examples/) are synthetic fixtures. Comparing `examples/spec.md` with `examples/bom.md` must give exactly one conflict, `P-101 / pressure` (`10 bar` against `900 kPa`, a 10 % difference), and two equivalent pairs: `12 L/min = 0.0002 m^3/s` and `25 mm = 0.025 m`.
-
-### Demonstration: pump station (synthetic)
-
-[`examples/pump_station/`](examples/pump_station/) holds a fully synthetic two-document case (a specification and a purchasing sheet). It is teaching data, not from any real project, customer or supplier. To reproduce it: start the web interface, choose **Pump station** under **Source**, press **Run audit** (or choose **My files** and upload `spec.md` as Document A and `purchasing.csv` as Document B). The older interface of 2026-11-17 used the checkbox **Use an example** instead of the Source selector. The result is fixed:
-
-- Verdict `CONFLICTS_FOUND` and `coverage_complete = false`, shown as "Conflicts found" and "Coverage incomplete: 4 items not compared".
-- One conflict, `P-101 · pressure`: `10 bar` (spec.md, line 5) against `900 kPa` (purchasing.csv, line 3), that is 1,000,000 Pa against 900,000 Pa, a 10 % difference.
-- Two verified equivalences: `12 L/min` = `0.0002 m^3/s` and `25 mm` = `0.025 m`.
-- Four items not compared, each shown with its source row: `5 hp` (the unit `hp` has more than one meaning, so it is not guessed and not matched to `3.7 kW`), the quoted CSV row `"T-301","design_temperature","95 degC"` (quoted fields are not supported, so the `80 degC` in the specification stays unmatched), and the two rows left without a partner.
-
-The numbers are checked in `tests/test_r6a_pump_station_case.py` with plain arithmetic, independent of the unit library.
 
 ## Kiro MCP tool
 
@@ -212,6 +401,10 @@ The optional field `dimension_key` in results is informational (sorted `[dimensi
 
 The contest requires meaningful use of Kiro, a public repository with an open-source license and a tracked `.kiro/` directory, a working application URL, and a public video under three minutes. This repository covers the source, license and `.kiro/` parts. A public Cloud app exists (see [Hosted operation](#hosted-operation-streamlit-community-cloud)). This README does not claim hosted quality checks of the interface that is currently deployed. The demo video and the written Kiro narrative are **not done**. Official rules: <https://kiroween.devpost.com/rules>.
 
+## Contributing and CI
+
+GitHub Actions runs `pip install -r requirements.txt`, `pip check` and `pytest -q` on Python 3.11 and 3.12 (Ubuntu 24.04). Run `python -m pytest -q` before you open a pull request. A local run on Python 3.11 passed 3,070 tests.
+
 ## License
 
-MIT © 2026 Eren Tahiroğlu. See [LICENSE](LICENSE). Third-party packages keep their own licenses; none is copied into this repository.
+MIT © 2026 Eren Tahiroğlu. See [LICENSE](LICENSE). Third-party packages keep their own licenses. None is copied into this repository.
