@@ -4,14 +4,16 @@
 
 **The spec says `10 bar`. The purchasing sheet says `900 kPa`. Which one will you order?**
 
-A deterministic auditor that finds contradictions between two engineering documents, with the exact file, line and original text of both sides.
+A deterministic auditor that finds contradictions between two engineering documents. Each conflict cites the file, line and original text of both rows.
 
 [![Python CI](https://github.com/ErenTahiroglu/SpecForge/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/ErenTahiroglu/SpecForge/actions/workflows/ci.yml)
 ![Python](https://img.shields.io/badge/python-3.11%20%7C%203.12-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
 ![LLM](https://img.shields.io/badge/LLM%20in%20the%20audit%20path-none-lightgrey)
 
-[Hosted app](https://kirospecforge.streamlit.app/) · [Architecture](#architecture) · [Quick start](#quick-start) · [Technical reference](#local-and-hosted-operation) · [Known limits](#known-limits-of-the-review)
+[Hosted app](https://kirospecforge.streamlit.app/) · [Demo video](https://youtu.be/7PDI352eFmg) · [Architecture](#architecture) · [Quick start](#quick-start) · [Technical reference](#local-and-hosted-operation) · [Known limits](#known-limits-of-the-review)
+
+**▶ [Watch the demo video (YouTube)](https://youtu.be/7PDI352eFmg)** · **[Open the hosted app](https://kirospecforge.streamlit.app/)**
 
 </div>
 
@@ -40,9 +42,10 @@ SpecForge is a Kiroween 2026 **Frankenstein** candidate, developed with Kiro. Th
 | Capability | Behavior |
 |---|---|
 | **Unit-aware comparison** | `12 L/min` equals `0.0002 m^3/s`. `25 mm` equals `0.025 m`. Dimensions that differ (for example `bar` against `m`) are reported, not compared. |
-| **Evidence, not opinions** | Every finding cites document, line and the original text of both rows. A PDF row cites `file.pdf:page-N` (local opt-in only). |
+| **Evidence, not opinions** | A conflict cites document, line and the original text of both rows. Items that were not compared (unmatched rows, unsupported units, unparsed rows) show the evidence that exists, which can be a single row from one document. A PDF row cites `file.pdf:page-N` (local opt-in only). |
 | **Honest verdicts** | Four outcomes: `CONFLICTS_FOUND`, `NOTHING_COMPARED`, `NO_CONFLICTS_PARTIAL_COVERAGE`, `NO_CONFLICTS_IN_COMPARED_ROWS`. `NO_CONFLICTS_IN_COMPARED_ROWS` needs a comparison and no coverage gap, and it covers supported rows only. |
-| **Self-contradiction detection** | If one file repeats a tag and property with different values, the result carries `INTERNAL_CONTRADICTION` and that item is not compared across files. |
+| **Self-contradiction detection** | If one file repeats a tag and property and the values disagree by more than the effective tolerance, the result carries `INTERNAL_CONTRADICTION` and that item is not compared across files. Repeats within the tolerance are consistent. |
+| **Known blind spots** | The recognizer reports measurement-like rows that it cannot compare. A layout that it does not recognize can go undetected, and then no warning appears. See [What is recognized, and what may be missed](#what-is-recognized-and-what-may-be-missed). |
 | **Refuses to guess** | `ton`, `gallon`, `hp`, `Btu`, `bbl` and similar units have several meanings. They are refused, not guessed. `degC` is read as absolute or as a difference only when the unit or a clear label says so. |
 | **Three front doors** | A Streamlit web UI, a FastAPI JSON endpoint and a Kiro MCP tool. All three call the same function. |
 | **Bounded input** | Size limits, a server-side PDF gate, a check for invisible text-direction characters in file names, and numeric range checks. Inputs that break a limit give an error code. Limits are listed in [Source format and limits](#source-format-and-limits). |
@@ -53,50 +56,31 @@ All three interfaces end in one pure function, `audit_documents` in [`app/core.p
 
 ```mermaid
 graph TD
-    subgraph Clients
-        U[Browser user]
-        H[curl / automation]
-        K[Kiro IDE or CLI]
-    end
+    U["Browser user"] --> UI
+    H["curl / automation"] --> API
+    K["Kiro IDE or CLI"] --> MCP
 
     subgraph "Interfaces (app/)"
         UI["ui.py<br/>Streamlit app"]
-        API["api.py<br/>FastAPI: GET /health, POST /audit"]
-        MCP["mcp_server.py<br/>FastMCP stdio tool:<br/>compare_engineering_rows"]
+        API["api.py<br/>GET /health, POST /audit"]
+        MCP["mcp_server.py<br/>tool: compare_engineering_rows"]
     end
 
-    subgraph "Input guards"
-        UP["upload_policy.py<br/>PDF off unless env flag is exactly 1"]
-        ING["ingest.py<br/>.md .txt .csv .pdf to text<br/>byte, page and stream limits"]
-    end
-
-    subgraph "Engine (no network, no LLM)"
-        CORE["core.py: audit_documents"]
-        PARSE["_parse<br/>row grammar, CSV quote blocks,<br/>unsupported-row recognizer"]
-        UNITS["Pint registry<br/>unit syntax check, ambiguity refusal,<br/>temperature semantics"]
-        CMP["Group by tag + property<br/>min/max extremes per source<br/>relative difference vs tolerance"]
-        VER["audit_verdict<br/>verdict + coverage_complete"]
-    end
-
-    subgraph Presentation
-        REP["report.py<br/>build_view, render_markdown"]
-    end
-
-    U --> UI
-    H --> API
-    K --> MCP
-    UI -->|"1. file names"| UP
-    UI -->|"2. file bytes"| ING
-    ING -->|"documents: name to text, input issues"| UI
+    UI -->|"1. file names"| UP["upload_policy.py<br/>PDF off unless env flag is exactly 1"]
+    UI -->|"2. file bytes"| ING["ingest.py<br/>.md .txt .csv, and .pdf only with the opt-in<br/>byte, page and stream limits"]
     UI -->|"3. documents + tolerance"| CORE
     API -->|"1 to 12 documents + tolerance"| CORE
     MCP -->|"spec + bom + tolerance"| CORE
-    CORE --> PARSE --> UNITS --> CMP --> VER
-    VER -->|"result dict:<br/>findings, matches, unmatched,<br/>warnings, coverage"| UI
-    VER --> API
-    VER --> MCP
-    UI --> REP
-    REP -->|"cards, Markdown, JSON download"| U
+
+    subgraph "Engine (app/core.py: no network, no LLM)"
+        CORE["audit_documents"] --> PARSE["_parse<br/>row grammar, CSV quote blocks,<br/>unsupported-row recognizer"]
+        PARSE --> CMP["Pint conversion, unit and temperature rules,<br/>group by tag + property,<br/>min/max per source vs tolerance"]
+        CMP --> VER["audit_verdict<br/>verdict + coverage_complete"]
+    end
+
+    VER --> RES["result dict<br/>findings, matches, unmatched, warnings, coverage<br/>(API and MCP tool return it as is)"]
+    RES --> REP["report.py: build_view, render_markdown<br/>(web UI only)"]
+    REP --> OUT["Cards, Markdown and JSON downloads"]
 ```
 
 How one audit runs in the web UI:
@@ -113,8 +97,8 @@ sequenceDiagram
     User->>UI: choose Source, press "Run audit"
     UI->>Pol: refused_pdf_names(names)
     alt PDF refused (default)
-        Pol-->>UI: PDF_DISABLED_IN_WEB_UI
-        UI-->>User: whole pair blocked, nothing audited
+        Pol-->>UI: names that the policy refuses
+        UI-->>User: PDF_DISABLED_IN_WEB_UI, whole pair blocked, nothing audited
     else allowed
         UI->>Ing: ingest_pair(A, B)
         Ing-->>UI: documents + input issues
@@ -408,11 +392,21 @@ The optional field `dimension_key` in results is informational (sorted `[dimensi
 
 ## Kiroween submission status
 
-The contest requires meaningful use of Kiro, a public repository with an open-source license and a tracked `.kiro/` directory, a working application URL, and a public video under three minutes. This repository covers the source, license and `.kiro/` parts. A public Cloud app exists (see [Hosted operation](#hosted-operation-streamlit-community-cloud)). This README does not claim hosted quality checks of the interface that is currently deployed. The demo video and the written Kiro narrative are **not done**. Official rules: <https://kiroween.devpost.com/rules>.
+The contest requires meaningful use of Kiro, a public repository with an open-source license and a tracked `.kiro/` directory, a working application URL, and a public video under three minutes. Official rules: <https://kiroween.devpost.com/rules>.
+
+- **Source, license and `.kiro/`:** covered by this repository.
+- **Application URL:** a public Cloud app exists (see [Hosted operation](#hosted-operation-streamlit-community-cloud)). The running commit of that app is **UNKNOWN**, and this README does not claim hosted quality checks of the interface that is currently deployed.
+- **Demo video:** public on YouTube: <https://youtu.be/7PDI352eFmg> ("SpecForge - Engineering Spec & SI-Unit Auditor | Kiroween 2026 Demo"). When this README was updated, YouTube listed it as public, not unlisted, with a length of 177 seconds (2:57).
+- **Devpost submission:** this README does **not** claim that the Devpost submission is complete.
 
 ## Contributing and CI
 
-GitHub Actions runs `pip install -r requirements.txt`, `pip check` and `pytest -q` on Python 3.11 and 3.12 (Ubuntu 24.04). Run `python -m pytest -q` before you open a pull request. A local run on Python 3.11 passed 3,070 tests.
+GitHub Actions (`.github/workflows/ci.yml`) runs `pip install -r requirements.txt`, `pip check` and `pytest -q` on Python 3.11 and 3.12 (Ubuntu 24.04). It runs for pull requests to `development` and for pushes to `development` and `main`.
+
+- **Confirmed by CI:** run [47235113594](https://github.com/ErenTahiroglu/SpecForge/actions/runs/47235113594) on commit `bd095f1` passed on Python 3.11 and on Python 3.12. This is a record of that commit. A later commit needs its own CI run.
+- **Local results (not CI):** on the maintainer's macOS machine, the full suite passed with 3,070 test cases on Python 3.11 and on Python 3.12 at that commit. The test suite has 801 test functions. Parametrized tests make up the difference.
+
+Run `python -m pytest -q` before you open a pull request.
 
 ## License
 
