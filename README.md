@@ -11,7 +11,7 @@ A deterministic auditor that finds contradictions between two engineering docume
 ![License](https://img.shields.io/badge/license-MIT-green)
 ![LLM](https://img.shields.io/badge/LLM%20in%20the%20audit%20path-none-lightgrey)
 
-[Live demo](https://kirospecforge.streamlit.app/) · [Architecture](#architecture) · [Quick start](#quick-start) · [Technical reference](#local-and-hosted-operation) · [Known limits](#known-limits-of-the-review)
+[Hosted app](https://kirospecforge.streamlit.app/) · [Architecture](#architecture) · [Quick start](#quick-start) · [Technical reference](#local-and-hosted-operation) · [Known limits](#known-limits-of-the-review)
 
 </div>
 
@@ -19,11 +19,11 @@ A deterministic auditor that finds contradictions between two engineering docume
 
 ## The problem
 
-Specifications and bills of materials drift apart. One document writes pressure in `bar`, the other in `kPa`. One writes flow in `L/min`, the other in `m^3/s`. A person who compares them by eye misses the real conflict or flags false ones. A language model is worse: it can confirm a wrong number with a confident sentence, and nobody can reproduce its answer.
+Specifications and bills of materials drift apart. One document writes pressure in `bar`, the other in `kPa`. One writes flow in `L/min`, the other in `m^3/s`. A person who compares them by eye can miss a real conflict. A language model can state a wrong number with confidence, and its answer can change from run to run.
 
-SpecForge takes the other road. It reads structured rows such as `P-101 | pressure | 10 bar`, converts every value to SI with [Pint](https://pint.readthedocs.io/), compares the values with a stated tolerance, and shows both original lines side by side. No language model and no external AI API is in the audit path. The same input always gives the same result.
+SpecForge takes the other road. It reads structured rows such as `P-101 | pressure | 10 bar`, converts every value to SI with [Pint](https://pint.readthedocs.io/), compares the values with a stated tolerance, and shows both original lines side by side. The audit engine uses no language model and no external AI API, makes no network calls of its own, and decides every comparison deterministically.
 
-The rule that shapes the whole code base: **a row the engine cannot read is never a pass.** It stays visible as a warning, and the result says `coverage_complete: false`.
+The rule that shapes the whole code base: **a row the engine recognizes but cannot compare is never counted as a pass.** It is reported as a warning, and the result says `coverage_complete: false`. A row in a layout the recognizer does not know can still be missed (see [What is recognized, and what may be missed](#what-is-recognized-and-what-may-be-missed)).
 
 ```text
 spec.md    line 3   P-101 | pressure | 10 bar        ->  1,000,000 Pa
@@ -31,19 +31,21 @@ bom.md     line 3   P-101 | pressure | 900 kPa       ->    900,000 Pa
                                                          10 % apart  ->  CONFLICT
 ```
 
-Built for the Kiroween 2026 **Frankenstein** category. The specifications, steering files, hook and MCP tool that Kiro used are tracked in [`.kiro/`](.kiro/).
+SpecForge is a Kiroween 2026 **Frankenstein** candidate, developed with Kiro. The specifications, steering files, hook and MCP tool are tracked in [`.kiro/`](.kiro/).
+
+**Status:** a working application that runs locally. A public Streamlit Community Cloud app exists, but the running commit of that app is unknown (see [Hosted operation](#hosted-operation-streamlit-community-cloud)). SpecForge is **not a certification** of any document, and a result without conflicts covers only the rows that were actually compared. For the contest status, see [Kiroween submission status](#kiroween-submission-status).
 
 ## What you get
 
 | Capability | Behavior |
 |---|---|
 | **Unit-aware comparison** | `12 L/min` equals `0.0002 m^3/s`. `25 mm` equals `0.025 m`. Dimensions that differ (for example `bar` against `m`) are reported, not compared. |
-| **Evidence, not opinions** | Every finding cites document, line and the original text of both rows. A PDF row cites `file.pdf:page-N`. |
-| **Honest verdicts** | Four outcomes: `CONFLICTS_FOUND`, `NOTHING_COMPARED`, `NO_CONFLICTS_PARTIAL_COVERAGE`, `NO_CONFLICTS_IN_COMPARED_ROWS`. A clean pass needs full coverage of the supported rows. |
+| **Evidence, not opinions** | Every finding cites document, line and the original text of both rows. A PDF row cites `file.pdf:page-N` (local opt-in only). |
+| **Honest verdicts** | Four outcomes: `CONFLICTS_FOUND`, `NOTHING_COMPARED`, `NO_CONFLICTS_PARTIAL_COVERAGE`, `NO_CONFLICTS_IN_COMPARED_ROWS`. `NO_CONFLICTS_IN_COMPARED_ROWS` needs a comparison and no coverage gap, and it covers supported rows only. |
 | **Self-contradiction detection** | If one file repeats a tag and property with different values, the result carries `INTERNAL_CONTRADICTION` and that item is not compared across files. |
 | **Refuses to guess** | `ton`, `gallon`, `hp`, `Btu`, `bbl` and similar units have several meanings. They are refused, not guessed. `degC` is read as absolute or as a difference only when the unit or a clear label says so. |
 | **Three front doors** | A Streamlit web UI, a FastAPI JSON endpoint and a Kiro MCP tool. All three call the same function. |
-| **Fail-closed input** | Size limits, a PDF gate, bidirectional-text filename checks and numeric range checks. A bad input gives an error code, never a silent skip. |
+| **Bounded input** | Size limits, a server-side PDF gate, a check for invisible text-direction characters in file names, and numeric range checks. Inputs that break a limit give an error code. Limits are listed in [Source format and limits](#source-format-and-limits). |
 
 ## Architecture
 
@@ -64,7 +66,7 @@ graph TD
     end
 
     subgraph "Input guards"
-        UP["upload_policy.py<br/>PDF off unless env flag = 1"]
+        UP["upload_policy.py<br/>PDF off unless env flag is exactly 1"]
         ING["ingest.py<br/>.md .txt .csv .pdf to text<br/>byte, page and stream limits"]
     end
 
@@ -83,8 +85,10 @@ graph TD
     U --> UI
     H --> API
     K --> MCP
-    UI --> UP --> ING
-    ING -->|"documents: name to text"| CORE
+    UI -->|"1. file names"| UP
+    UI -->|"2. file bytes"| ING
+    ING -->|"documents: name to text, input issues"| UI
+    UI -->|"3. documents + tolerance"| CORE
     API -->|"1 to 12 documents + tolerance"| CORE
     MCP -->|"spec + bom + tolerance"| CORE
     CORE --> PARSE --> UNITS --> CMP --> VER
@@ -157,18 +161,23 @@ python -m pip install -r requirements.txt
 python -m pytest -q
 ```
 
+Direct dependencies are pinned to the versions tested on Python 3.11 and 3.12 (see [`requirements.txt`](requirements.txt); Pint differs by Python version because Pint 0.26 needs Python 3.12). Transitive dependencies are not locked.
+
 ### Web interface
 
 ```bash
 python -m streamlit run app/ui.py
 ```
 
-1. Choose a **Source**: `Basic` (`examples/spec.md` and `examples/bom.md`), `Pump station` (`examples/pump_station/`) or `My files` (`.md`, `.txt`, `.csv`).
-2. Press **Run audit**. Changing the source, the files or the tolerance removes the old result.
-3. Switch between **Overview** and **Detailed evidence**. Both show the same stored audit.
-4. Download the Markdown report or the JSON data.
+This is the interface of this source tree. The hosted interface depends on the deployed `main` revision (see [Hosted operation](#hosted-operation-streamlit-community-cloud)).
 
-Start Streamlit from the repository root so that it reads `.streamlit/config.toml`.
+- **Source.** Choose one of three sources: **Basic** (`examples/spec.md` and `examples/bom.md`, synthetic), **Pump station** (`examples/pump_station/`, synthetic) or **My files**. For My files, choose Document A and Document B (`.md`, `.txt` or `.csv`) in the upload boxes. Choosing a file switches the source to My files.
+- **PDF upload is off by default.** The web interface accepts `.md`, `.txt` and `.csv` only. A `.pdf` (in any letter case) in either upload box is refused, and the whole pair is not audited. The interface shows: "PDF upload is disabled in the public demo; use Markdown, TXT or CSV. The PDF engine remains available only in explicitly opted-in local operation." The refusal is checked on the server, after the files are received and before any PDF reader runs. It does not depend on the browser's file filter only.
+- **Local PDF opt-in.** To read text-based PDFs on your own machine, start the app with the environment variable set to exactly `1`: `SPECFORGE_ENABLE_LOCAL_PDF_UI=1 python -m streamlit run app/ui.py`. Any other value (`true`, `yes`, `0`, empty) keeps PDF off. The opt-in enables the PDF engine and its [PDF limits](#pdf-limits); those limits are not a CPU-time or memory guarantee. Do not set this variable on a public deployment. On Streamlit Community Cloud, root-level secrets are also exposed as environment variables, so do not add it as a Cloud secret either. The JSON API and the MCP tool accept text only; they are not changed.
+- **Run audit.** Press **Run audit** to start an audit. The audit engine runs once for each press. Changing the source, the files or the tolerance after a run removes the old result, so press **Run audit** again.
+- **View.** After a run, choose **Overview** or **Detailed evidence** under **View**. Both views show the same stored audit. The View switch only changes the presentation. It never runs an audit again.
+- **Downloads.** The Markdown report and the JSON data come from the same audit and do not change when you switch the view.
+- **Limits.** The **Formats & limits** control lists the supported files and rows. A file name that contains invisible text-direction characters blocks **Run audit** until you rename the file. This guards one known spoofing case. It does not prevent every misleading file name.
 
 ### JSON API
 
